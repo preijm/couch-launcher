@@ -1,10 +1,17 @@
 package nl.reijm.banklaunchtv
 
+import android.Manifest
 import android.accessibilityservice.AccessibilityService
+import android.accessibilityservice.AccessibilityServiceInfo
+import android.content.ComponentName
+import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.provider.Settings
 import android.util.Log
 import android.view.KeyEvent
 import android.view.accessibility.AccessibilityEvent
+import android.view.accessibility.AccessibilityManager
 
 /**
  * Makes the remote's YouTube button open our YouTube (TizenTube) instead of the official app,
@@ -28,10 +35,11 @@ class RemoteKeys : AccessibilityService() {
             else -> null
         } ?: return false // not ours, or nothing installed: let the TV handle it
         if (event.action == KeyEvent.ACTION_UP) {
+            Log.i(TAG, "Remote button ${event.keyCode}: opening ${intent.`package` ?: intent.component?.packageName}")
             try {
                 startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
             } catch (e: Exception) {
-                Log.w(TAG, "Could not open YouTube", e)
+                Log.w(TAG, "Could not open the app for button ${event.keyCode}", e)
             }
         }
         return true
@@ -70,6 +78,7 @@ class RemoteKeys : AccessibilityService() {
     }
     override fun onServiceConnected() {
         Log.i(TAG, "Remote buttons: on")
+        ButtonService.wanted(this, true)
     }
     override fun onInterrupt() {}
 
@@ -79,5 +88,46 @@ class RemoteKeys : AccessibilityService() {
         const val YOUTUBE_KEY = 196
         private const val OFFICIAL_YOUTUBE = "com.google.android.youtube.tv"
         private val AD_FREE_YOUTUBE = listOf("io.gh.reisxd.tizentube.cobalt", "org.smarttube.stable", "org.smarttube.beta")
+    }
+}
+
+/**
+ * Keeps the button service running. The TV can drop it (after an update of this app, a crash, or
+ * a restart of the TV) and then quietly opens its own YouTube again. With the permission from
+ * tv.sh keys-on the home screen switches the service off and on, which makes Android connect it again.
+ */
+object ButtonService {
+    private const val TAG = "BankLaunch"
+    private var lastTry = 0L
+
+    /** Remembered once the service ran, so it also comes back when the TV wiped the setting. */
+    fun wanted(c: Context, on: Boolean) =
+        c.getSharedPreferences("keys", Context.MODE_PRIVATE).edit().putBoolean("wanted", on).apply()
+
+    private fun running(c: Context): Boolean {
+        val am = c.getSystemService(AccessibilityManager::class.java) ?: return false
+        return am.getEnabledAccessibilityServiceList(AccessibilityServiceInfo.FEEDBACK_ALL_MASK)
+            .any { it.resolveInfo?.serviceInfo?.packageName == c.packageName }
+    }
+
+    fun repair(c: Context) {
+        if (c.checkSelfPermission(Manifest.permission.WRITE_SECURE_SETTINGS) != PackageManager.PERMISSION_GRANTED) return
+        if (running(c)) return
+        val me = ComponentName(c, RemoteKeys::class.java)
+        val cr = c.contentResolver
+        val all = Settings.Secure.getString(cr, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES).orEmpty()
+            .split(':').filter { it.isNotBlank() && it != "null" }
+        val others = all.filter { ComponentName.unflattenFromString(it) != me }
+        val inSetting = others.size < all.size
+        val wanted = c.getSharedPreferences("keys", Context.MODE_PRIVATE).getBoolean("wanted", false)
+        if (!inSetting && !wanted) return // switched off on purpose (or never on)
+        // Connecting takes a moment: don't keep switching while Android is still on it.
+        val now = System.currentTimeMillis()
+        if (now - lastTry < 60_000) return
+        lastTry = now
+        Log.i(TAG, "Remote buttons were not running: switching them on again")
+        Settings.Secure.putString(cr, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES, others.joinToString(":").ifEmpty { null })
+        Settings.Secure.putString(cr, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES, (others + me.flattenToShortString()).joinToString(":"))
+        Settings.Secure.putInt(cr, Settings.Secure.ACCESSIBILITY_ENABLED, 1)
     }
 }
