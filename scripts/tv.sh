@@ -42,6 +42,8 @@ keys_on() {
   "$ADB" shell settings put secure enabled_accessibility_services "${rest:-null}"
   "$ADB" shell settings put secure enabled_accessibility_services "${rest:+$rest:}$SVC"
   "$ADB" shell settings put secure accessibility_enabled 1
+  # Lets the home screen switch the buttons back on itself when the TV drops them.
+  "$ADB" shell pm grant $PKG android.permission.WRITE_SECURE_SETTINGS || true
 }
 is_enabled() { "$ADB" shell pm list packages -e "$1" | tr -d '\r' | grep -qx "package:$1"; }
 
@@ -92,6 +94,9 @@ case "${1:-}" in
     else
       echo "OFF? button service not seen running: run scripts/tv.sh keys-on"; ok=0
     fi
+    if "$ADB" shell dumpsys package $PKG | grep -q "WRITE_SECURE_SETTINGS: granted=true"; then
+      echo "ok   home screen may switch the buttons back on"
+    else echo "OFF  home screen can't switch the buttons back on: run scripts/tv.sh keys-on"; ok=0; fi
     if is_enabled $YT; then echo "ok   TizenTube installed"
     else echo "OFF  TizenTube not installed or switched off: run scripts/tv.sh yt-install"; ok=0; fi
     [ $ok = 1 ] && echo "All fine. Still the wrong YouTube? Press the button, then: $ADB logcat -d -s BankLaunch | tail" ;;
@@ -100,6 +105,7 @@ case "${1:-}" in
     cur=$("$ADB" shell settings get secure enabled_accessibility_services | tr -d '\r')
     new=$(echo "$cur" | tr ':' '\n' | grep -vx "$svc" | paste -sd: - || true)
     "$ADB" shell settings put secure enabled_accessibility_services "${new:-null}"
+    "$ADB" shell pm revoke $PKG android.permission.WRITE_SECURE_SETTINGS || true
     echo "YouTube button: back to the TV's own" ;;
   data-backup)
     # The TV keeps only ~10 days of detail; everything older lives in this one file.

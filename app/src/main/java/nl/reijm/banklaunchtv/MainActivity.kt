@@ -136,6 +136,7 @@ class MainActivity : Activity() {
                 Intent.ACTION_SCREEN_OFF -> replayIntro = true
                 Intent.ACTION_SCREEN_ON -> {
                     if (visible) loadStats(opening = true)
+                    io.execute { ButtonService.repair(this@MainActivity) }
                     if (replayIntro && visible) { replayIntro = false; closeOverlay(); playIntro() }
                 }
             }
@@ -232,6 +233,7 @@ class MainActivity : Activity() {
         visible = true
         updateClock()
         loadStats(opening = true)
+        io.execute { ButtonService.repair(this) }
         updateSpeaker()
         if (launching) { launching = false; root.alpha = 1f; focusRow(current) }
         if (dirty) rebuildList(force = true)
@@ -373,11 +375,15 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun valueFor(st: AppStats?): Long = when (period) {
+    /**
+     * The time shown for an app, in whole minutes like the numbers on screen, so a few seconds
+     * (an app opened by accident, or busy in the background) don't colour the bar while it says 0h 00m.
+     */
+    private fun valueFor(st: AppStats?): Long = (when (period) {
         Period.WEEK -> st?.week
         Period.MONTH -> st?.month
         Period.YEAR -> st?.year
-    } ?: 0L
+    } ?: 0L) / 60_000 * 60_000
 
     private fun loadingViews() = listOf<View>(findViewById(R.id.total), findViewById(R.id.segments), findViewById(R.id.perDay))
 
