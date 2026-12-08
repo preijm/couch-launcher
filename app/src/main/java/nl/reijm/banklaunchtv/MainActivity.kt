@@ -385,7 +385,13 @@ class MainActivity : Activity() {
         Period.YEAR -> st?.year
     } ?: 0L) / 60_000 * 60_000
 
-    private fun loadingViews() = listOf<View>(findViewById(R.id.total), findViewById(R.id.segments), findViewById(R.id.perDay))
+    /** What pulses while counting: the big total and each app's time. */
+    private fun loadingViews() = listOf<View>(findViewById(R.id.total)) + rows.map { it.time }
+
+    private fun setBarsLoading(on: Boolean) {
+        findViewById<SegmentBar>(R.id.segments).loading = on
+        rows.forEach { it.share.loading = on }
+    }
 
     /** Numbers out of date: blank them and let the card breathe until [showStats] fills it. */
     private fun showLoading() {
@@ -396,7 +402,6 @@ class MainActivity : Activity() {
         findViewById<TextView>(R.id.total).text = "···"
         findViewById<SegmentBar>(R.id.segments).setValues(emptyList())
         findViewById<TextView>(R.id.perDay).text = ""
-        rows.forEach { fillRow(it) }
         val views = loadingViews()
         pulse = ValueAnimator.ofFloat(1f, 0.3f).apply {
             duration = 750
@@ -405,11 +410,14 @@ class MainActivity : Activity() {
             addUpdateListener { a -> views.forEach { it.alpha = a.animatedValue as Float } }
             start()
         }
+        rows.forEach { fillRow(it) } // after the pulse starts, so each app's time shows its dots
+        setBarsLoading(true)
     }
 
     private fun stopLoading() {
         pulse?.cancel() ?: return
         pulse = null
+        setBarsLoading(false)
         loadingViews().forEach { it.animate().alpha(1f).setDuration(250).start() }
     }
 
@@ -473,7 +481,7 @@ class MainActivity : Activity() {
         val total = apps.sumOf { valueFor(stats[it.name]) }
         val max = apps.maxOf { valueFor(stats[it.name]) }.coerceAtLeast(1L)
         val now = Date()
-        r.time.text = if (r.app == null && !demo) "not on this TV" else if (hasUsage) UsageRepo.format(v) else ""
+        r.time.text = if (r.app == null && !demo) "not on this TV" else if (hasUsage) UsageRepo.format(v) else if (pulse != null) "···" else ""
         r.share.setValue(if (hasUsage) v.toFloat() / max else 0f, r.color)
         r.pct.text = if (hasUsage && total > 0) "${(v * 100 / total)}%" else "–"
         r.monthLabel.text = monthFmt.format(now).uppercase(en)

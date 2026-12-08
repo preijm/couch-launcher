@@ -116,16 +116,22 @@ class UsageRepo(private val ctx: Context) {
             perDay[d] = dayTotals(d, now)
             d = addDays(d, 1)
         }
+        val tDays = System.currentTimeMillis()
         // Earlier days of this year only exist in what we saved before.
         val saved = savedDays()
         val savedYear = saved.filter { (day, _) -> day in yearStart until from }
-        // Once we've saved every day since 1 January, our own count is exact; Android's yearly
-        // record (2 Nov to 2 Nov, spread evenly) would only blur it.
-        val yearExact = saved.filterValues { it.isNotEmpty() }.keys.minOrNull()?.let { it <= yearStart } == true
+        // From the first day we counted ourselves on, our own count is exact. Android's own
+        // records are only needed for the part before that, and asking for them is slow.
+        val countedFrom = saved.filterValues { it.isNotEmpty() }.keys.minOrNull()
+        fun exactSince(t: Long) = countedFrom != null && countedFrom <= t
+        // Android's yearly record runs 2 Nov to 2 Nov, spread evenly: it would only blur an exact year.
+        val yearExact = exactSince(yearStart)
+        val monthExact = exactSince(from)
 
-        val monthly = systemTotals(UsageStatsManager.INTERVAL_MONTHLY, monthStart, now)
-        val yearly = overlapTotals(UsageStatsManager.INTERVAL_YEARLY, yearStart, now)
-        val weekly = systemTotals(UsageStatsManager.INTERVAL_WEEKLY, weekStart, now)
+        val monthly = if (monthExact) emptyMap() else systemTotals(UsageStatsManager.INTERVAL_MONTHLY, monthStart, now)
+        val yearly = if (yearExact) emptyMap() else overlapTotals(UsageStatsManager.INTERVAL_YEARLY, yearStart, now)
+        val weekly = if (monthExact) emptyMap() else systemTotals(UsageStatsManager.INTERVAL_WEEKLY, weekStart, now)
+        val tSystem = System.currentTimeMillis()
 
         // Last week up to this moment: its Monday until yesterday-a-week-ago whole, then the same
         // weekday until the same time. Null when any of those days has no record.
@@ -139,9 +145,12 @@ class UsageRepo(private val ctx: Context) {
                 days += dayTotals(x, now).takeIf { it.isNotEmpty() } ?: return@run null
                 x = addDays(x, 1)
             }
-            days += fromEvents(sameDay, sameMoment) ?: return@run null
+            days += lastWeekPartDay(sameDay, sameMoment) ?: return@run null
             days
         }
+        val tEnd = System.currentTimeMillis()
+        android.util.Log.i("BankLaunch", "Counted in ${tEnd - now} ms: days ${tDays - now}, Android's records ${tSystem - tDays}" +
+            (if (monthExact && yearExact) " (not needed)" else "") + ", last week ${tEnd - tSystem}")
 
         val result = specs.associate { spec ->
             fun sum(m: Map<String, Long>?) = spec.packages.sumOf { m?.get(it) ?: 0L }
@@ -162,6 +171,19 @@ class UsageRepo(private val ctx: Context) {
         }
         saveSnapshot(result, today)
         return result
+    }
+
+    private var partDay: Pair<Long, Map<String, Long>?>? = null
+    private var partDayAt = 0L
+
+    /**
+     * Last week's same day up to this time of day. Counted again at most every few minutes:
+     * a few minutes more or less doesn't change the comparison, and reading a day's events is slow.
+     */
+    private fun lastWeekPartDay(day: Long, until: Long): Map<String, Long>? {
+        val cached = partDay
+        if (cached != null && cached.first == day && until - partDayAt in 0..5 * 60_000L) return cached.second
+        return fromEvents(day, until).also { partDay = day to it; partDayAt = until }
     }
 
     /**

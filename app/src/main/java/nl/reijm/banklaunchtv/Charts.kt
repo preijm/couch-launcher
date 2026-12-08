@@ -34,6 +34,47 @@ private class Tween(private val view: View) {
     fun lerp(from: Float, to: Float) = from + (to - from) * t
 }
 
+/**
+ * "Still counting": a soft light that sweeps along an empty bar, again and again, until
+ * the numbers are in. Draws on top of the bar's own empty track.
+ */
+private class Shimmer(private val view: View) {
+    private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val r = RectF()
+    private var anim: ValueAnimator? = null
+    private var at = 0f
+
+    var on = false
+        set(value) {
+            if (field == value) return
+            field = value
+            anim?.cancel(); anim = null
+            if (value) anim = ValueAnimator.ofFloat(0f, 1f).apply {
+                duration = 1300
+                repeatCount = ValueAnimator.INFINITE
+                interpolator = android.view.animation.AccelerateDecelerateInterpolator()
+                addUpdateListener { at = it.animatedValue as Float; view.invalidate() }
+                start()
+            }
+            view.invalidate()
+        }
+
+    fun draw(c: Canvas, w: Float, h: Float) {
+        if (!on) return
+        val band = w * 0.35f
+        val x = -band + (w + band) * at
+        paint.shader = android.graphics.LinearGradient(x, 0f, x + band, 0f,
+            intArrayOf(0x00FFFFFF, 0x55FFFFFF, 0x00FFFFFF), null, android.graphics.Shader.TileMode.CLAMP)
+        val rad = h / 2f
+        c.save()
+        r.set(0f, 0f, w, h)
+        c.clipRect(r)
+        r.set(maxOf(0f, x), 0f, minOf(w, x + band), h)
+        c.drawRoundRect(r, rad, rad, paint)
+        c.restore()
+    }
+}
+
 /** This array grown or shrunk to [n] entries, new ones 0. */
 private fun FloatArray.resized(n: Int) = FloatArray(n) { getOrElse(it) { 0f } }
 
@@ -46,6 +87,12 @@ class SegmentBar @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? = 
     private var to = FloatArray(0)
     private val tween = Tween(this)
     private val r = RectF()
+    private val shimmer = Shimmer(this)
+
+    /** Still counting: an empty bar with a light sweeping along it. */
+    var loading: Boolean
+        get() = shimmer.on
+        set(v) { shimmer.on = v }
 
     fun setValues(values: List<Pair<Long, Int>>) {
         val total = values.sumOf { it.first }.toFloat()
@@ -68,6 +115,7 @@ class SegmentBar @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? = 
         val shown = parts.count { it > 0f }
         if (shown == 0) {
             paint.color = 0xFF1A1A1A.toInt(); r.set(0f, 0f, width.toFloat(), height.toFloat()); c.drawRoundRect(r, rad, rad, paint)
+            shimmer.draw(c, width.toFloat(), height.toFloat())
             return
         }
         val usable = width - gap * (shown - 1)
@@ -174,6 +222,12 @@ class ShareLine @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? = n
     private var color = Color.WHITE
     private val tween = Tween(this)
     private val r = RectF()
+    private val shimmer = Shimmer(this)
+
+    /** Still counting: an empty line with a light sweeping along it. */
+    var loading: Boolean
+        get() = shimmer.on
+        set(v) { shimmer.on = v }
 
     fun setValue(f: Float, appColor: Int) {
         val next = f.coerceIn(0f, 1f)
@@ -189,7 +243,7 @@ class ShareLine @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? = n
         paint.color = 0xFF1A1A1A.toInt()
         r.set(0f, 0f, width.toFloat(), height.toFloat()); c.drawRoundRect(r, rad, rad, paint)
         val f = tween.lerp(from, fraction)
-        if (f <= 0f) return
+        if (f <= 0f) { shimmer.draw(c, width.toFloat(), height.toFloat()); return }
         paint.color = color
         r.set(0f, 0f, width * f, height.toFloat()); c.drawRoundRect(r, rad, rad, paint)
     }
