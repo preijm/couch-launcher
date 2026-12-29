@@ -81,7 +81,7 @@ class MainActivity : Activity() {
     private val monthFmt = SimpleDateFormat("MMMM", en)
 
     private lateinit var root: FrameLayout
-    private lateinit var left: View
+    private lateinit var left: ViewGroup
     private lateinit var list: LinearLayout
     private lateinit var weekCard: View
     private lateinit var overlay: FrameLayout
@@ -1218,6 +1218,7 @@ class MainActivity : Activity() {
         panelScroll.scrollTo(0, 0)
         if (overlay.visibility != View.VISIBLE) {
             returnFocus = currentFocus
+            homeFocusable(false)
             overlay.alpha = 0f
             overlay.visibility = View.VISIBLE
             val panel = findViewById<View>(R.id.panel)
@@ -1228,9 +1229,20 @@ class MainActivity : Activity() {
         panelBody.post { firstFocusable(panelBody)?.requestFocus() }
     }
 
+    /**
+     * The panel only covers the home screen; Android would still pick the rows and buttons behind it
+     * when an arrow key is pressed. So nothing there can be selected while a panel is open.
+     */
+    private fun homeFocusable(on: Boolean) {
+        val mode = if (on) ViewGroup.FOCUS_BEFORE_DESCENDANTS else ViewGroup.FOCUS_BLOCK_DESCENDANTS
+        list.descendantFocusability = mode
+        left.descendantFocusability = mode
+    }
+
     private fun closeOverlay() {
         if (overlay.visibility != View.VISIBLE) return
         overlay.animate().alpha(0f).setDuration(150).withEndAction { overlay.visibility = View.GONE }.start()
+        homeFocusable(true) // before handing the selection back
         val back = returnFocus
         if (back != null && back.isAttachedToWindow) back.requestFocus() else focusRow(current)
     }
