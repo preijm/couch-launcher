@@ -8,6 +8,9 @@ import android.os.Build
 import android.os.Process
 import org.json.JSONObject
 import java.text.SimpleDateFormat
+import java.time.Instant
+import java.time.LocalDate
+import java.time.ZoneId
 import java.util.Calendar
 import java.util.Locale
 
@@ -55,7 +58,6 @@ class UsageRepo(private val ctx: Context) {
 
     private val usm = ctx.getSystemService(Context.USAGE_STATS_SERVICE) as UsageStatsManager
     private val prefs = ctx.getSharedPreferences("usage_days", Context.MODE_PRIVATE)
-    private val keyFmt = SimpleDateFormat("yyyy-MM-dd", Locale.US)
 
     fun hasPermission(): Boolean {
         val ops = ctx.getSystemService(Context.APP_OPS_SERVICE) as AppOpsManager
@@ -102,7 +104,7 @@ class UsageRepo(private val ctx: Context) {
         // Saved days from an older (wrong) way of counting are thrown away and recounted.
         val now = System.currentTimeMillis()
         val today = dayStart(now)
-        if (prefs.getInt("format", 1) != FORMAT) recount(today)
+        if (prefs.getInt("format", 1) != FORMAT) recount(today, now)
 
         val weekStart = weekStartOf(today)
         val monthStart = monthStartOf(today)
@@ -240,12 +242,12 @@ class UsageRepo(private val ctx: Context) {
 
         val weeks = (7 downTo 0).map { back ->
             val start = addDays(thisWeek, -7 * back)
-            period("w:" + keyFmt.format(start), start, addDays(start, 7), UsageStatsManager.INTERVAL_WEEKLY)
+            period("w:" + dateKey(start), start, addDays(start, 7), UsageStatsManager.INTERVAL_WEEKLY)
         }
         val months = (11 downTo 0).map { back ->
             val start = cal(thisMonth).apply { add(Calendar.MONTH, -back) }.timeInMillis
             val end = cal(start).apply { add(Calendar.MONTH, 1) }.timeInMillis
-            period("m:" + keyFmt.format(start), start, end, UsageStatsManager.INTERVAL_MONTHLY)
+            period("m:" + dateKey(start), start, end, UsageStatsManager.INTERVAL_MONTHLY)
         }
         return History(weeks, months)
     }
@@ -278,7 +280,7 @@ class UsageRepo(private val ctx: Context) {
 
     /** Foreground time per package for the day starting at [start]. Finished days are cached. */
     private fun dayTotals(start: Long, now: Long): Map<String, Long> {
-        val key = "d:" + keyFmt.format(start)
+        val key = "d:" + dateKey(start)
         val isToday = start == dayStart(now)
         if (!isToday) prefs.getString(key, null)?.let { return decode(it) }
 
@@ -309,6 +311,7 @@ class UsageRepo(private val ctx: Context) {
         var screenOn = true        // until told otherwise, the screen was on at the start
         var screenOnSince = start
         var anyResumed = false     // something came on screen since the screen went on
+        var offAt = 0L             // when the screen went off with nothing resumed before it
 
         fun stop(pkg: String, at: Long) {
             val from = since.remove(pkg) ?: return
@@ -334,6 +337,11 @@ class UsageRepo(private val ctx: Context) {
                     // just sitting in the background (Sony's TV app does that).
                     if (screen !in seen) {
                         seen += screen
+                        // TV switched off while watching past midnight: the screen goes off just before
+                        // the app says it paused, so count it up to the moment the screen went off.
+                        if (e.eventType == UsageEvents.Event.ACTIVITY_PAUSED && !screenOn && e.timeStamp - offAt < 60_000L) {
+                            total[pkg] = (total[pkg] ?: 0L) + (offAt - screenOnSince)
+                        }
                         if (e.eventType == UsageEvents.Event.ACTIVITY_PAUSED && pkg !in since && screenOn && !anyResumed) {
                             since[pkg] = screenOnSince
                         }
@@ -345,6 +353,7 @@ class UsageRepo(private val ctx: Context) {
                 UsageEvents.Event.SCREEN_NON_INTERACTIVE, UsageEvents.Event.DEVICE_SHUTDOWN -> {
                     since.keys.toList().forEach { stop(it, e.timeStamp) }
                     resumed.clear()
+                    if (screenOn) offAt = if (anyResumed) 0L else e.timeStamp
                     screenOn = false
                 }
                 UsageEvents.Event.SCREEN_INTERACTIVE, UsageEvents.Event.DEVICE_STARTUP -> {
@@ -386,34 +395,75 @@ class UsageRepo(private val ctx: Context) {
     }
 
     /**
-     * After a change in how we count: recount only what the TV can still recount (its last 9 days,
-     * and the weeks and months those fall in). Older days are kept as they are, never thrown away:
-     * Android no longer has them, so throwing them away would lose them for good.
+     * After a change in how we count: recount the days the TV still has all events of, and clean up.
+     * A day is only replaced when the TV can really count it again; older days are kept as they are,
+     * because Android no longer has them and they'd be lost for good.
+     *
+     * Format 5 also repairs days, weeks and months that were saved under another date (the date
+     * formatter was shared by two threads, which mixed up their dates).
      */
-    private fun recount(today: Long) {
+    private fun recount(today: Long, now: Long) {
         val edit = prefs.edit()
-        val recent = addDays(today, -9)
-        prefs.all.keys.forEach { k ->
-            val day = runCatching { keyFmt.parse(k.substring(2))?.time }.getOrNull() ?: return@forEach
-            val drop = when {
-                k.startsWith("d:") -> day >= recent
-                k.startsWith("w:") -> addDays(day, 7) > recent
-                k.startsWith("m:") -> cal(day).apply { add(Calendar.MONTH, 1) }.timeInMillis > recent
-                else -> false
-            }
+        val days = HashMap(savedDays())
+
+        // Not finished yet, or an impossible date: would be taken for real once that day is over.
+        prefs.all.keys.filter { it.startsWith("d:") }.forEach { k ->
+            val day = keyDay(k)
+            if (day == null || day >= today || cal(day).get(Calendar.YEAR) < 2020) { edit.remove(k); days.remove(day) }
+        }
+
+        val firstEvent = firstEventSince(addDays(today, -14), now)
+        for (back in 14 downTo 1) {
+            val day = addDays(today, -back)
+            val whole = firstEvent != null && firstEvent <= day
+            if (!whole && !days[day].isNullOrEmpty()) continue
+            val fresh = fromEvents(day, addDays(day, 1)) ?: continue
+            if (!whole && fresh.isEmpty()) continue
+            edit.putString("d:" + dateKey(day), encode(fresh))
+            days[day] = fresh
+        }
+
+        val firstCounted = days.filterValues { it.isNotEmpty() }.keys.minOrNull()
+        prefs.all.forEach { (k, v) ->
+            if (v !is String || !(k.startsWith("w:") || k.startsWith("m:"))) return@forEach
+            val start = keyDay(k)
+            if (start == null) { edit.remove(k); return@forEach }
+            val week = k.startsWith("w:")
+            val c = cal(start)
+            val realStart = if (week) c.get(Calendar.DAY_OF_WEEK) == Calendar.MONDAY else c.get(Calendar.DAY_OF_MONTH) == 1
+            val end = if (week) addDays(start, 7) else c.apply { add(Calendar.MONTH, 1) }.timeInMillis
+            val drop = !realStart || end > today ||
+                // This app in a period from before it existed: another period's numbers.
+                (firstCounted != null && end <= firstCounted && ctx.packageName in decode(v)) ||
+                // Every day counted: add it up again from the days, that's exact.
+                generateSequence(start) { addDays(it, 1) }.takeWhile { it < end }.all { !days[it].isNullOrEmpty() }
             if (drop) edit.remove(k)
         }
         edit.putInt("format", FORMAT).apply()
     }
 
+    /** When the oldest event Android still has since [from] happened. */
+    private fun firstEventSince(from: Long, now: Long): Long? {
+        val events = usm.queryEvents(from, now) ?: return null
+        val e = UsageEvents.Event()
+        return if (events.getNextEvent(e)) e.timeStamp else null
+    }
+
     private fun savedDays(): Map<Long, Map<String, Long>> =
         prefs.all.mapNotNull { (k, v) ->
             if (!k.startsWith("d:") || v !is String) return@mapNotNull null
-            val day = runCatching { keyFmt.parse(k.substring(2))?.time }.getOrNull() ?: return@mapNotNull null
+            val day = keyDay(k) ?: return@mapNotNull null
             day to decode(v)
         }.toMap()
 
     // ------------------------------------------------------------------ helpers
+
+    // java.time, not SimpleDateFormat: counting and the history run at the same time on two threads,
+    // and a shared SimpleDateFormat then gives wrong dates.
+    private fun dateKey(t: Long): String = Instant.ofEpochMilli(t).atZone(ZoneId.systemDefault()).toLocalDate().toString()
+    private fun keyDay(key: String): Long? = runCatching {
+        LocalDate.parse(key.substring(2)).atStartOfDay(ZoneId.systemDefault()).toInstant().toEpochMilli()
+    }.getOrNull()
 
     private fun encode(m: Map<String, Long>) = m.entries.joinToString(";") { "${it.key}=${it.value}" }
     private fun decode(s: String): Map<String, Long> = s.split(';').mapNotNull {
@@ -432,7 +482,7 @@ class UsageRepo(private val ctx: Context) {
         /** Numbers older than this are out of date: hide them until new ones are counted. */
         const val FRESH = 60_000L
         /** Raise when the way days are counted changes, so saved days are recounted. */
-        private const val FORMAT = 4
+        private const val FORMAT = 5
 
         /** "6h 10m", "0h 50m"; from 10 hours on, whole hours only: 43h 35m shows as "44h". */
         fun format(ms: Long): String {
